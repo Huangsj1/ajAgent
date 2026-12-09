@@ -16,7 +16,7 @@
 | 模型结果 | 必须先检查 `stop_reason == completed`。incomplete/refused/empty_output 等直接结束，不执行该响应里的工具，也不进入普通完成验证。 |
 | 权限 | read 通常直接允许，但 deny 优先；write/execute 仅在没有自动批准或已保存授权时询问。未配置交互回调时返回 permission_required 工具错误，正常答案路径最终会被同名状态拦截。 |
 | 并行条件 | 仅连续的 `effect == read AND parallel == True` 工具组成并行组。其他调用都是串行屏障；结果始终按原调用顺序回填。delegate 默认符合并行条件，task_status 则显式禁止并行。 |
-| changed 与 evidence | 内置 changed 追踪成功的 write_file/apply_proposal/restore_file；不会自动发现任意命令修改的所有文件。`EvidenceMap.add()` 只接收成功工具的 sources，规范化并去重，来源记录本身不证明结论正确。 |
+| changed 与 evidence | 内置 changed 追踪成功的 write_file/apply_proposal/apply_sandbox_change/restore_file；不会自动发现任意命令修改的所有文件。`EvidenceMap.add()` 只接收成功工具的 sources，规范化并去重，来源记录本身不证明结论正确。 |
 | 完成验证 | 除 Markdown 本地链接外，还执行 before_finish hooks（包括任务计划完成检查），有 changed 且配置了 validation_command 时执行验收命令。失败最多反馈修复 max_repairs 次，之后 validation_failed。 |
 | 重复检测 | signature 包含工具名、规范化参数与序列化结果，并排序、排除 call ID。默认最近 12 个批次中同一 signature 第 2 次触发低预算提示，第 3 次立即无工具收尾，状态 no_progress；不要求连续重复。 |
 | 最终收尾 | finalize 使用原始请求、预算提示和能容纳的最近完整工具证据，不纳入 assistant 计划文字，不携带工具；绕过普通 before_finish 验证，保留 step_limit/budget_limit/no_progress 原因。硬预算或时间耗尽可能无法再请求收尾。 |
@@ -210,7 +210,7 @@ EvidenceMap 的记录包含 id、uri、kind、title、locator，并保留原有 
 
 实现依据：[runner.py](../src/ajagent/harness/runner.py) 第 153、205、230 行、[policy.py](../src/ajagent/harness/policy.py) 第 18 行、[registry.py](../src/ajagent/tools/common/registry.py) 第 15、37、60 行、[evidence.py](../src/ajagent/tools/common/evidence.py) 第 6 行。
 
-### 4.1 命令执行与 Docker Sandbox（V1）
+### 4.1 命令执行与 Docker Sandbox（V1 / V2）
 
 `run_command` 和 `run_python` 共用同一执行策略。CLI 从配置读取 `[sandbox]`，创建 `Execution` 时选择后端。模型只能提交工具参数，不能更换后端、镜像、挂载或网络策略。已有的审批、pending、Budget 和结果脱敏仍由 Runner 负责。
 
@@ -221,8 +221,14 @@ flowchart TD
     C -->|local| L[宿主机进程组]
     C -->|docker| D[检查 Docker CLI 和命令白名单或脚本入口]
     D --> E[筛选文件并复制到临时目录]
-    E --> F[docker create 离线只读容器]
-    F --> G[docker start -a 执行命令]
+    E --> F[docker create 离线容器]
+    F -->|read-only| G[docker start -a 执行命令]
+    F -->|workspace-write| W[只读快照复制到容器 tmpfs]
+    W --> X[docker exec 执行命令]
+    X -->|退出码为 0| Y[比较快照与副本，生成待审批变更]
+    X -->|非零退出| H
+    X -->|超时或中断| I
+    Y --> H
     G --> H[限量收集输出与退出码]
     G -->|超时或中断| I[结束附着的 CLI 进程组]
     H --> J[docker rm -f 并释放临时目录]
@@ -239,7 +245,7 @@ flowchart TD
 
 ```sh
 docker build -t ajagent-sandbox:v1 - < sandbox/Dockerfile
-AJAGENT_TEST_DOCKER=1 uv run pytest -q tests/test_sandbox.py tests/test_sandbox_docker.py
+AJAGENT_TEST_DOCKER=1 uv run pytest -q tests/test_sandbox*.py
 ```
 
 [工具配置模板](../config/tools.example.toml) 默认选择 Docker。已有配置在 `config/tools.local.toml` 中添加或修改以下表。省略整个表时兼容旧配置，使用 `local`，命令具有宿主机用户权限。Docker 模式下缺少 CLI、引擎或镜像会报错，不会切换到 local。
@@ -247,6 +253,7 @@ AJAGENT_TEST_DOCKER=1 uv run pytest -q tests/test_sandbox.py tests/test_sandbox_
 ```toml
 [sandbox]
 backend = "docker"
+mode = "workspace-write"
 memory_mb = 512
 cpus = 1.0
 pids_limit = 64
@@ -258,11 +265,40 @@ snapshot_entries = 5000
 
 1. `run_command` 校验 argv 首项，保留相对工作目录。`run_python` 只接受工作区内现有的 Python 脚本，在容器中使用 `python -B /workspace/...`。两个入口都不拼接 Shell 字符串。
 2. 每次调用复制整个工作区中允许访问的普通文件。沿用 Workspace 路径规则，排除隐藏路径、主配置、`*.local.toml`、软硬链接及特殊文件。默认最多扫描 5000 个条目、复制 64 MiB，超限返回 `too_large`。普通文件中的凭据仍可能被读取，请将密钥放在受保护位置。
-3. 副本只读挂载到 `/workspace`，根文件系统只读，`/tmp` 提供 64 MiB 临时空间。容器使用 UID/GID 10001，禁用外部网络、额外 capabilities 和提权。镜像包含 Python 3.12、pytest、rg，不继承宿主机虚拟环境。需要其他依赖时在可信镜像中预装并重新构建。
+3. `read-only` 模式把快照只读挂载到 `/workspace`。V2 将快照只读挂载到 `/input`，再复制到容器内可写的 `/workspace`。两种模式下，根文件系统只读，`/tmp` 提供 64 MiB 临时空间。容器使用 UID/GID 10001，禁用外部网络、额外 capabilities 和提权。镜像包含 Python 3.12、pytest、rg，不继承宿主机虚拟环境。需要其他依赖时在可信镜像中预装并重新构建。
 4. 快照、创建和执行共享 Runner 给出的剩余时间。正常结束、超时或中断均尝试强制删除指定容器，清理另设 5 秒上限。若 Docker 服务中断导致无法确认清理，根据错误中的容器名运行 `docker ps -a` 核查。进程被强制杀死时无法保证 finally 执行。
 5. `run_command` 合并输出，`run_python` 分离 stdout/stderr。两者保留首尾截断、`exit_code` 和原有来源字段，并在 Docker 结果中附加 `sandbox` 信息。进程非零退出仍需按退出码判断。
 
-**Plan、Task 与 Session。** `verify_task` 和完成前的验收命令继续经 Runner 调用 `run_command`。先用 `write_file` 等经审批的工具生成交付文件，再让命令读取并验证。要求命令在项目内生成文件的检查会在只读模式下失败。每次调用都使用新容器，临时文件不会跨步骤或会话保留。文件工具、RAG 内部检索和 MCP 服务不在此容器内。
+### 4.2 V2 可写副本、逐文件审批和恢复
+
+模板默认使用 `workspace-write`。已有 Docker 配置省略 `mode` 时沿用 V1 的 `read-only`。两者复用同一镜像。可写副本使用 tmpfs，容量为 `snapshot_bytes`，初始文件也占用其中的空间。
+
+例如脚本把结果写到 `reports/summary.txt`。命令退出后，真实项目中尚无该文件。模型从 `changes` 获取 `proposal_id`，调用 `apply_sandbox_change` 才能请求写回。命令返回的 Diff 可以截断，审批描述展示完整 Diff。批准后可用返回的 `change_id` 调用 `restore_file`。
+
+```mermaid
+flowchart TD
+    A[命令成功退出] --> B[隔离的 Python 进程比较 /input 和 /workspace]
+    B --> C{宿主机校验路径、文件类型、大小和基线哈希}
+    C -->|不符合| D[rejected 并附原因]
+    C -->|符合| E[pending 提案和 Diff]
+    E --> F[apply_sandbox_change]
+    E --> G[discard_sandbox_change 丢弃]
+    F --> H{Runner 权限策略}
+    H -->|拒绝| G
+    H -->|未获得授权| I[保持待审批]
+    H -->|允许| J{再次检查路径与原始 SHA-256}
+    J -->|冲突| K[拒绝覆盖，重新执行生成提案]
+    J -->|一致| L[write_file 写回并记录 FileHistory]
+    L --> M[更新 changed 和 Task 进度]
+    L --> N[restore_file 检查写后哈希并恢复]
+```
+
+- **范围。** 只接受普通 UTF-8 文件的新增和修改，遵循 `write_chars` 和 `max_file_bytes`。删除、链接、特殊文件、二进制、受保护路径和权限变更不会写回。移动文件可能出现一条新增和一条被拒绝的删除。非零退出、超时或采集失败不会写回文件。
+- **审批。** 每个提案只对应一个固定路径和内容。拒绝写回会丢弃该提案，禁用 `write_file` 同样阻止写回。沿用已有的 `allow_all` 和工具自动批准配置，已授权时不会重复弹窗。多文件逐个处理，没有跨文件事务。
+- **生命周期。** 单次最多采集 64 个变更，采集报告上限 2 MiB，超限返回 `sandbox_diff`。当前执行器内存最多保留 64 个待处理提案。容器随命令销毁，提案在当前进程内可用，退出后需要重新生成。文件历史保存在 `.ajagent/changes`。
+- **Plan 与 Task。** 先应用生成文件，再调用 `verify_task`。验收命令仍经 Runner 调用 `run_command`，读取新快照，检查真实文件及退出码。生成提案本身不计入持久进度。长输出进入 artifact 时仍保留退出码。文件工具、RAG 内部检索和 MCP 服务不在此容器内。
+
+变更采集见 [collect.py](../src/ajagent/sandbox/collect.py#L31)，提案校验和写回见 [changes.py](../src/ajagent/sandbox/changes.py#L19)。
 
 实现入口见 [Execution](../src/ajagent/tools/execution/runtime.py#L11)、[策略](../src/ajagent/sandbox/policy.py#L5)、[工作区快照](../src/ajagent/sandbox/workspace.py#L17)、[Docker 执行器](../src/ajagent/sandbox/docker.py#L24)、[进程管理](../src/ajagent/sandbox/process.py#L11) 和 [Task 验收](../src/ajagent/tasks/progress.py#L160)。
 

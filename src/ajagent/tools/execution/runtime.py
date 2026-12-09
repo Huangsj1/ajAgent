@@ -1,6 +1,7 @@
 """Workspace writes and policy-selected execution tools."""
 import difflib
 
+from ajagent.sandbox.changes import Changes
 from ajagent.sandbox.docker import DockerExecutor
 from ajagent.sandbox.local import LocalExecutor, command as command
 from ajagent.sandbox.policy import SandboxPolicy
@@ -11,22 +12,26 @@ from ajagent.tools.common.base import ToolError, ToolSpec, schema
 class Execution:
     def __init__(self, workspace, policy=SandboxPolicy()):
         self.policy = policy
-        self.executor = DockerExecutor(workspace, policy) if policy.backend == 'docker' else LocalExecutor(workspace)
         self.workspace = workspace
         self.options = workspace.options
         self.timeout = workspace.timeout
         self.history = FileHistory(workspace)
+        self.changes = Changes(self) if policy.mode == 'workspace-write' else None
+        self.executor = (DockerExecutor(workspace, policy, self.changes)
+                         if policy.backend == 'docker' else LocalExecutor(workspace))
 
-    def preview(self, path, content):
+    def preview(self, path, content, *, full=False):
         """Preview the diff of a workspace file write"""
         target = self.workspace.resolve(path)
         if target.exists() and (not target.is_file() or target.stat().st_size > self.options.max_file_bytes):
             raise ToolError('too_large', f'Target must be a file of at most {self.options.max_file_bytes} bytes')
-        before = target.read_text(encoding='utf-8') if target.exists() else ''
-        diff = ''.join(difflib.unified_diff(before.splitlines(True), content.splitlines(True),
-                                          fromfile=path, tofile=path))
+        before = target.read_bytes().decode('utf-8') if target.exists() else ''
+        lines = difflib.unified_diff(before.splitlines(True), content.splitlines(True), fromfile=path, tofile=path)
+        # Keep adjacent removals/additions distinct when a file has no final newline.
+        diff = ''.join(line if line.endswith('\n') else line + '\n\\ No newline at end of file\n' for line in lines)
+        limit = len(diff) if full else self.options.diff_chars
         return {'path': path, 'before_chars': len(before), 'after_chars': len(content),
-                'diff': diff[:self.options.diff_chars], 'diff_truncated': len(diff) > self.options.diff_chars}
+                'diff': diff[:limit], 'diff_truncated': len(diff) > limit}
 
     def write_file(self, path, content):
         change = self.preview(path, content)
@@ -54,7 +59,11 @@ class Execution:
     def specs(self):
         environment = ('in an offline read-only Docker workspace copy' if self.policy.backend == 'docker'
                        else 'on the host without isolation')
-        return [ToolSpec('restore_file', 'Restore one file-tool write only when its current hash still matches. Does not undo commands or external changes.',
+        if self.changes:
+            environment = ('in a disposable offline Docker copy. Review changes and call '
+                           'apply_sandbox_change per file to persist them')
+        extra = self.changes.specs() if self.changes else []
+        return extra + [ToolSpec('restore_file', 'Restore one file-tool write only when its current hash still matches. Does not undo commands or external changes.',
                          schema({'change_id': {'type':'string', 'pattern':'^[a-f0-9]{32}$'}}, ['change_id']), self.history.restore, 'execute'),
                 ToolSpec('run_python', f'Execute an approved workspace Python script {environment}.', schema({
             'path': {'type': 'string', 'maxLength': self.options.path_chars},

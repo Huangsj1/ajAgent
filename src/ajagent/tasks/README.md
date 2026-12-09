@@ -67,7 +67,7 @@ uv run ajagent --task TASK_ID '根据已有进度继续'
   change.json             # 前后哈希、路径和状态
 ```
 
-write_file 和 apply_proposal 的实际写入都经过 FileHistory。工具返回 change_id，restore_file 只有在当前文件仍匹配该次修改后的哈希时才能恢复，避免覆盖后来编辑；新建文件恢复为不存在。run_command/run_python 任意脚本产生的修改、数据库和外部副作用不在文件回滚范围内；不能把文件恢复称为整次运行回滚。
+write_file、apply_proposal 和 apply_sandbox_change 的实际写入都经过 FileHistory。工具返回 change_id，restore_file 只有在当前文件仍匹配该次修改后的哈希时才能恢复，避免覆盖后来编辑；新建文件恢复为不存在。run_command/run_python 任意脚本产生的修改、数据库和外部副作用不在文件回滚范围内；不能把文件恢复称为整次运行回滚。
 
 ## 用户反馈
 

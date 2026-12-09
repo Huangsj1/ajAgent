@@ -173,6 +173,8 @@ class Runner:
             if call.name == 'apply_proposal' and hasattr(self, 'proposals'):
                 description = self.proposals.inspect(args['artifact'])[0]
                 description['review'] = args['review']
+            if call.name == 'apply_sandbox_change':
+                description = self.execution.changes.inspect(**args)
             if call.name == 'write_file':
                 description = self.execution.preview(**args)
             if self.policy.needs_approval(tool, args):
@@ -184,6 +186,8 @@ class Runner:
             self.state.status = 'running'
             self.events.emit('permission_decided', self.step, call.call_id, tool=call.name, decision=decision)
             if decision != 'allow':
+                if call.name == 'apply_sandbox_change' and decision == 'deny':
+                    self.execution.changes.discard(**args)
                 self.needs_permission |= decision == 'ask'
                 raise ToolError('permission_required' if decision == 'ask' else 'permission_denied',
                                 'Tool needs explicit approval' if decision == 'ask' else 'Tool denied by user or policy')
@@ -215,7 +219,11 @@ class Runner:
             preview = encoded[:size]
             if call.name in {'run_command', 'run_python'}:
                 preview = encoded[:size // 2] + '\n...\n' + encoded[-size // 2:]
-            result.data = {'preview': preview, 'artifact': str(path),
+            # Task checks still need the real exit status when a diff becomes an artifact.
+            status = {}
+            if result.ok and call.name in {'run_command', 'run_python'}:
+                status = {k: result.data[k] for k in ('exit_code', 'sandbox') if k in result.data}
+            result.data = {**status, 'preview': preview, 'artifact': str(path),
                            'hint': 'Use read_artifact to read a bounded slice', 'truncated': True}
         self.events.emit('tool_finished', self.step, call.call_id, tool=call.name,
                            elapsed=time.monotonic() - started, ok=result.ok,

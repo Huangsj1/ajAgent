@@ -183,7 +183,7 @@ class TaskProgress:
         return {'task_id':task['id'], 'status':task['status'], 'evidence':evidence}, []
 
     def observe(self, call, args, result):
-        if result.ok and call.name in {'write_file', 'apply_proposal', 'restore_file'}:
+        if result.ok and call.name in {'write_file', 'apply_proposal', 'apply_sandbox_change', 'restore_file'}:
             self.last_progress_step = self.runner.step
 
     def before_step(self, step):

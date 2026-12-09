@@ -87,3 +87,62 @@ def test_task_verification_uses_sandbox(tmp_path, execution):
         assert result['evidence'][0]['result']['sandbox']['backend'] == 'docker'
     finally:
         store.close()
+
+
+def test_writable_copy_and_review(tmp_path):
+    from test_sandbox_changes import writable_runner
+    from test_long_running import attach, objectives
+    from ajagent.core.types import ToolCall
+    import json
+
+    run = writable_runner(tmp_path, lambda _: 'once')
+    run.execution.workspace.timeout = 15
+    store = attach(run)
+    try:
+        store.create('Test', objectives()[:1])
+        store.start('1')
+        (tmp_path / 'demo.py').write_text("""
+from pathlib import Path
+assert Path('/input/demo.py').is_file()
+Path('1.txt').write_text('1')
+Path('demo.py').write_text('print(1)')
+Path('nested').mkdir()
+Path('nested/新.txt').write_text('中文')
+Path('.env').write_text('private')
+Path('binary').write_bytes(b'abc\\0')
+Path('symlink').symlink_to('/etc/passwd')
+Path('delete.me').unlink()
+Path('mode').chmod(0o755)
+""")
+        for name in ['delete.me', 'mode']:
+            (tmp_path / name).write_text('safe')
+        data, _ = run.execution.run_python('demo.py')
+        assert data['exit_code'] == 0, data
+        changes = {item['path']: item for item in data['changes']}
+        assert not (tmp_path / '1.txt').exists()
+        assert (tmp_path / 'delete.me').read_text() == 'safe'
+        for name in ['.env', 'binary', 'symlink', 'delete.me', 'mode']:
+            assert changes[name]['status'] == 'rejected', changes
+        assert changes['demo.py']['type'] == 'modified'
+        assert changes['nested/新.txt']['type'] == 'created'
+        args = {'proposal_id': changes['1.txt']['proposal_id']}
+        result = run.execute(ToolCall('test', 'apply_sandbox_change', json.dumps(args)))
+        assert result.ok
+        assert store.verify('OK')[0]['status'] == 'passed'
+        run.execution.history.restore(result.data['change_id'])
+        assert not (tmp_path / '1.txt').exists()
+    finally:
+        store.close()
+
+
+def test_writable_failure_and_timeout(tmp_path):
+    execution = Execution(Workspace(tmp_path, tmp_path / 'config', timeout=10),
+                          SandboxPolicy('docker', 'workspace-write'))
+    (tmp_path / 'sub').mkdir()
+    data, _ = execution.run_command(['python', '-c', 'open("unexpected","w"); exit(7)'], 'sub')
+    assert data['exit_code'] == 7 and data['changes'] == []
+    execution.timeout = 1
+    with pytest.raises(ToolError) as error:
+        execution.run_command(['python', '-c', 'import time; time.sleep(20)'])
+    assert error.value.code == 'timeout'
+    assert not execution.changes.pending and not (tmp_path / 'sub/unexpected').exists()

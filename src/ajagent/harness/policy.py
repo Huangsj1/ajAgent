@@ -21,6 +21,8 @@ class Policy:
                 and self.key(tool, args) not in self.grants)
 
     def decide(self, tool, args, describe):
+        if tool.name == 'apply_sandbox_change' and 'write_file' in self.denied:
+            return 'deny'
         if tool.name in self.denied:
             return 'deny'
         if not self.needs_approval(tool, args):
