@@ -3,6 +3,7 @@ from dataclasses import dataclass, field, fields
 import math
 from pathlib import Path
 import tomllib
+from ajagent.sandbox.policy import SandboxPolicy
 
 
 @dataclass(frozen=True)
@@ -174,6 +175,7 @@ class TavilySettings:
 
 @dataclass(frozen=True)
 class Options:
+    sandbox: SandboxPolicy = field(default_factory=SandboxPolicy)
     tools: ToolOptions = field(default_factory=ToolOptions)
     context: ContextOptions = field(default_factory=ContextOptions)
     memory: MemoryOptions = field(default_factory=MemoryOptions)
@@ -186,12 +188,12 @@ class Options:
     def from_config(cls, config):
         groups = {}
         limits = config.get('limits', {})
-        known = {item.name for item in fields(cls)} - {'harness'}
+        known = {item.name for item in fields(cls)} - {'harness', 'sandbox'}
         if set(limits) - known:
             raise ValueError('Unknown limits section')
         for item in fields(cls):
             default = item.default_factory()
-            values = config.get('harness', {}) if item.name == 'harness' else limits.get(item.name, {})
+            values = config.get(item.name, {}) if item.name in {'harness', 'sandbox'} else limits.get(item.name, {})
             valid = {f.name for f in fields(default)}
             if set(values) - valid:
                 raise ValueError(f'Unknown {item.name} option')

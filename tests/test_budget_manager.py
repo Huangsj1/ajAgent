@@ -146,7 +146,7 @@ def test_non_step_trigger_is_identified():
 def test_missing_executable_is_actionable(tmp_path, monkeypatch):
     from ajagent.tools.execution.runtime import command
     from ajagent.tools.common.base import ToolError
-    monkeypatch.setattr('ajagent.tools.execution.runtime.shutil.which', lambda _: None)
+    monkeypatch.setattr('ajagent.sandbox.local.shutil.which', lambda _: None)
     with pytest.raises(ToolError, match='not on PATH') as error:
         command(['rg', 'needle', '.'], tmp_path)
     assert error.value.code == 'executable_not_found'

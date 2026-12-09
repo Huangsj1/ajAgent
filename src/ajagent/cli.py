@@ -103,7 +103,7 @@ def main():
         adapter = DeepSeekModel if settings.provider == "deepseek" else OpenAIModel
         print(f"Provider: {settings.provider} | Model: {settings.model}")
 
-        execution = Execution(Workspace(settings.workspace, settings.config_path, settings.tool_timeout, options.tools))
+        execution = Execution(Workspace(settings.workspace, settings.config_path, settings.tool_timeout, options.tools), options.sandbox)
         harness = options.harness
         validation = json.loads(args.validate_command) if args.validate_command else list(harness.validation_command)
         validation = validation or None

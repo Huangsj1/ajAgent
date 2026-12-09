@@ -14,6 +14,8 @@ for file in config/*.example.toml; do
 done
 ```
 
+新配置默认用 Docker 运行 `run_command` 和 `run_python`。首次执行命令前启动 Docker，在仓库根目录运行 `docker build -t ajagent-sandbox:v1 - < sandbox/Dockerfile`。旧配置没有 `[sandbox]` 时仍在宿主机执行。详见[执行流程第 4.1 节](docs/execution-flow.md#41-命令执行与-docker-sandboxv1)。
+
 在 `config/models.local.toml` 填写模型名称与 API key，在 `config/runtime.local.toml` 选择默认 provider。所有 `*.local.toml` 都被 Git 忽略。
 
 ```sh

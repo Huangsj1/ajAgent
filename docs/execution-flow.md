@@ -210,6 +210,62 @@ EvidenceMap 的记录包含 id、uri、kind、title、locator，并保留原有 
 
 实现依据：[runner.py](../src/ajagent/harness/runner.py) 第 153、205、230 行、[policy.py](../src/ajagent/harness/policy.py) 第 18 行、[registry.py](../src/ajagent/tools/common/registry.py) 第 15、37、60 行、[evidence.py](../src/ajagent/tools/common/evidence.py) 第 6 行。
 
+### 4.1 命令执行与 Docker Sandbox（V1）
+
+`run_command` 和 `run_python` 共用同一执行策略。CLI 从配置读取 `[sandbox]`，创建 `Execution` 时选择后端。模型只能提交工具参数，不能更换后端、镜像、挂载或网络策略。已有的审批、pending、Budget 和结果脱敏仍由 Runner 负责。
+
+```mermaid
+flowchart TD
+    A[Runner 完成审批并限制超时] --> B[执行工具校验工作目录或脚本路径]
+    B --> C{配置的 backend}
+    C -->|local| L[宿主机进程组]
+    C -->|docker| D[检查 Docker CLI 和命令白名单或脚本入口]
+    D --> E[筛选文件并复制到临时目录]
+    E --> F[docker create 离线只读容器]
+    F --> G[docker start -a 执行命令]
+    G --> H[限量收集输出与退出码]
+    G -->|超时或中断| I[结束附着的 CLI 进程组]
+    H --> J[docker rm -f 并释放临时目录]
+    I --> J
+    F -->|创建失败| J
+    D -->|不可用| K[返回工具错误]
+    E -->|超限| K
+    J --> M[返回结果或传播异常]
+    L --> M
+    M --> N[Runner 记录结果并继续原有流程]
+```
+
+**启用。** 在仓库根目录构建镜像，构建时需要联网下载依赖。运行时使用 `--pull=never`，不会自行拉取缺失镜像。
+
+```sh
+docker build -t ajagent-sandbox:v1 - < sandbox/Dockerfile
+AJAGENT_TEST_DOCKER=1 uv run pytest -q tests/test_sandbox.py tests/test_sandbox_docker.py
+```
+
+[工具配置模板](../config/tools.example.toml) 默认选择 Docker。已有配置在 `config/tools.local.toml` 中添加或修改以下表。省略整个表时兼容旧配置，使用 `local`，命令具有宿主机用户权限。Docker 模式下缺少 CLI、引擎或镜像会报错，不会切换到 local。
+
+```toml
+[sandbox]
+backend = "docker"
+memory_mb = 512
+cpus = 1.0
+pids_limit = 64
+snapshot_bytes = 67108864
+snapshot_entries = 5000
+```
+
+**单次执行的边界。**
+
+1. `run_command` 校验 argv 首项，保留相对工作目录。`run_python` 只接受工作区内现有的 Python 脚本，在容器中使用 `python -B /workspace/...`。两个入口都不拼接 Shell 字符串。
+2. 每次调用复制整个工作区中允许访问的普通文件。沿用 Workspace 路径规则，排除隐藏路径、主配置、`*.local.toml`、软硬链接及特殊文件。默认最多扫描 5000 个条目、复制 64 MiB，超限返回 `too_large`。普通文件中的凭据仍可能被读取，请将密钥放在受保护位置。
+3. 副本只读挂载到 `/workspace`，根文件系统只读，`/tmp` 提供 64 MiB 临时空间。容器使用 UID/GID 10001，禁用外部网络、额外 capabilities 和提权。镜像包含 Python 3.12、pytest、rg，不继承宿主机虚拟环境。需要其他依赖时在可信镜像中预装并重新构建。
+4. 快照、创建和执行共享 Runner 给出的剩余时间。正常结束、超时或中断均尝试强制删除指定容器，清理另设 5 秒上限。若 Docker 服务中断导致无法确认清理，根据错误中的容器名运行 `docker ps -a` 核查。进程被强制杀死时无法保证 finally 执行。
+5. `run_command` 合并输出，`run_python` 分离 stdout/stderr。两者保留首尾截断、`exit_code` 和原有来源字段，并在 Docker 结果中附加 `sandbox` 信息。进程非零退出仍需按退出码判断。
+
+**Plan、Task 与 Session。** `verify_task` 和完成前的验收命令继续经 Runner 调用 `run_command`。先用 `write_file` 等经审批的工具生成交付文件，再让命令读取并验证。要求命令在项目内生成文件的检查会在只读模式下失败。每次调用都使用新容器，临时文件不会跨步骤或会话保留。文件工具、RAG 内部检索和 MCP 服务不在此容器内。
+
+实现入口见 [Execution](../src/ajagent/tools/execution/runtime.py#L11)、[策略](../src/ajagent/sandbox/policy.py#L5)、[工作区快照](../src/ajagent/sandbox/workspace.py#L17)、[Docker 执行器](../src/ajagent/sandbox/docker.py#L24)、[进程管理](../src/ajagent/sandbox/process.py#L11) 和 [Task 验收](../src/ajagent/tasks/progress.py#L160)。
+
 ## 5. 完成验证、预算收尾与异常退出
 
 ```mermaid

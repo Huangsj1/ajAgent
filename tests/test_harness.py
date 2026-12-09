@@ -166,7 +166,7 @@ def test_offline_cases_and_trace_replay(tmp_path, monkeypatch, capsys):
 def test_command_interrupt_reaps_process(tmp_path, monkeypatch):
     import subprocess
     import selectors
-    import ajagent.tools.execution.runtime as execution
+    import ajagent.sandbox.process as execution
     original = subprocess.Popen
     processes = []
     def spawn(*args, **kwargs):

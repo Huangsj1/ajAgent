@@ -50,3 +50,12 @@ enabled = ["files", "database", "execution", "web", "skills", "delegation", "art
 disabled = []
 skills_path = "../skills"
 mcp_config = "mcp.local.toml"
+
+[sandbox]
+# Build first: docker build -t ajagent-sandbox:v1 - < sandbox/Dockerfile
+backend = "docker"
+memory_mb = 512
+cpus = 1.0
+pids_limit = 64
+snapshot_bytes = 67108864
+snapshot_entries = 5000

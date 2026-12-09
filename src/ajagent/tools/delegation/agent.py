@@ -28,7 +28,7 @@ def delegation_tool(parent, model_factory=None, client=None, *, allow_nested=Fal
                     if name in roles[role] and tool.effect == 'read' and name not in {'delegate', 'read_artifact', 'browser_navigate', 'browser_read'}}
         session = Session(parent.session.path.parent.parent, parent.session.provider,
                           parent.session.model, options=options.memory)
-        execution = Execution(parent.execution.workspace)
+        execution = Execution(parent.execution.workspace, parent.execution.policy)
         reserve = getattr(getattr(parent.model, 'settings', None), 'output_tokens', RUNTIME.output_tokens)
         builder = ContextBuilder(parent.builder.budget + reserve, reserve, options.context)
         child = Runner(model_factory() if model_factory else copy(parent.model), registry, session,
