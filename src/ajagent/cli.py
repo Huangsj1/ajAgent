@@ -103,7 +103,7 @@ def main():
         adapter = DeepSeekModel if settings.provider == "deepseek" else OpenAIModel
         print(f"Provider: {settings.provider} | Model: {settings.model}")
 
-        execution = Execution(Workspace(settings.workspace, settings.config_path, settings.tool_timeout, options.tools), options.sandbox)
+        execution = Execution(Workspace(settings.workspace, settings.config_path, settings.tool_timeout, options.tools), options.sandbox, session.id)
         harness = options.harness
         validation = json.loads(args.validate_command) if args.validate_command else list(harness.validation_command)
         validation = validation or None
@@ -115,6 +115,7 @@ def main():
         secrets += [os.getenv(name, '') for name in ('OPENAI_API_KEY', 'DEEPSEEK_API_KEY', 'TAVILY_API_KEY')]
         secrets += [section.get('api_key', '') for section in config.values() if isinstance(section, dict)]
         with ExitStack() as stack:
+            stack.callback(execution.close)
             client = stack.enter_context(httpx.Client())
             runner = Runner(adapter(settings, client), registry, session, builder, execution,
                             ask=approve if sys.stdin.isatty() else None,

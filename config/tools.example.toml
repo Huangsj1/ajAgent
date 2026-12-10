@@ -55,6 +55,8 @@ mcp_config = "mcp.local.toml"
 # Build first: docker build -t ajagent-sandbox:v1 - < sandbox/Dockerfile
 backend = "docker"
 mode = "workspace-write"
+lifecycle = "session"
+idle_seconds = 900
 memory_mb = 512
 cpus = 1.0
 pids_limit = 64

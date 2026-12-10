@@ -12,7 +12,7 @@ from ajagent.tools.common.base import ToolError, ToolSpec, schema
 class Proposal:
     path: str
     original: str | None    # original file hash, None if the file did not exist
-    content: str            # new content
+    content: str | None     # None means delete, not an empty file
 
 
 class Changes:
@@ -28,6 +28,15 @@ class Changes:
                 or len(name) > self.workspace.options.path_chars or not name.isprintable()):
             raise ToolError('invalid_path', 'Unsafe change path')
         self.workspace.resolve(name)
+        if item.get('reason') == 'deleted':
+            original = root / path
+            if not original.is_file() or original.stat().st_size > self.workspace.options.max_file_bytes:
+                raise ToolError('invalid_delete', 'Deletion requires a bounded snapshot file')
+            raw = original.read_bytes()
+            if b'\0' in raw:
+                raise ToolError('binary', 'Binary file')
+            raw.decode('utf-8')
+            return Proposal(name, sha256(raw).hexdigest(), None)
         if 'reason' in item:
             raise ToolError(item['reason'], 'Unsupported change')
         raw = b64decode(item['content'], validate=True)
@@ -68,6 +77,8 @@ class Changes:
         digest = sha256(target.read_bytes()).hexdigest() if target.exists() else None
         if digest != proposal.original:
             raise ToolError('sandbox_conflict', 'Workspace changed since snapshot. Run the command again.')
+        if proposal.content is None:
+            return {'type': 'deleted', **self.execution.preview(proposal.path, '', full=full)}
         return {'type': 'created' if digest is None else 'modified',
                 **self.execution.preview(proposal.path, proposal.content, full=full)}
 
@@ -81,6 +92,8 @@ class Changes:
         # Recheck after the human approval interval, then reuse FileHistory.
         self.inspect(proposal_id)
         proposal = self.pending.pop(proposal_id)
+        if proposal.content is None:
+            return self.execution.history.delete(proposal.path, proposal.original)
         return self.execution.write_file(proposal.path, proposal.content)
 
     def discard(self, proposal_id):
@@ -91,7 +104,7 @@ class Changes:
     def specs(self):
         args = schema({'proposal_id': {'type': 'string', 'pattern': '^[a-f0-9]{32}$'}}, ['proposal_id'])
         return [
-            ToolSpec('apply_sandbox_change', 'Request approval to write one pending sandbox diff. '
+            ToolSpec('apply_sandbox_change', 'Request approval to apply one pending creation, modification or deletion. '
                      'Returns a change_id for restore_file. Apply before verifying persistent outputs.',
                      args, self.apply, 'execute', parallel=False),
             ToolSpec('discard_sandbox_change', 'Discard a pending sandbox diff without modifying the workspace.',

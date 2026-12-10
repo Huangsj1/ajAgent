@@ -96,3 +96,27 @@ def test_artifact_preserves_exit_code(tmp_path):
     args = {'argv': ['python', '-c', 'print("x"*5000); exit(7)']}
     result = run.execute(ToolCall('test', 'run_command', json.dumps(args)))
     assert result.ok and result.data['artifact'] and result.data['exit_code'] == 7
+
+
+def test_delete_approval_conflict_and_restore(tmp_path):
+    from ajagent.tools.common.base import ToolError
+
+    prompts = []
+    run = writable_runner(tmp_path, lambda d: prompts.append(d) or 'once')
+    root = tmp_path / 'snapshot'
+    root.mkdir()
+    target = tmp_path / 'note.md'
+    target.write_bytes(b'old\r\n')
+    target.chmod(0o755)
+    (root / target.name).write_bytes(target.read_bytes())
+    proposal = run.execution.changes.stage(root, [{'path': target.name, 'reason': 'deleted'}])[0]
+    call = ToolCall('del', 'apply_sandbox_change', json.dumps({'proposal_id': proposal['proposal_id']}))
+    result = run.execute(call)
+    assert result.ok and prompts[0]['type'] == 'deleted' and '-old' in prompts[0]['diff']
+    assert not target.exists() and not run.hooks.validate('ok', None)
+    target.write_text('replacement')
+    with pytest.raises(ToolError, match='occupies'):
+        run.execution.history.restore(result.data['change_id'])
+    target.unlink()
+    run.execution.history.restore(result.data['change_id'])
+    assert target.read_bytes() == b'old\r\n' and target.stat().st_mode & 0o111

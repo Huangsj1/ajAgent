@@ -210,7 +210,7 @@ EvidenceMap 的记录包含 id、uri、kind、title、locator，并保留原有 
 
 实现依据：[runner.py](../src/ajagent/harness/runner.py) 第 153、205、230 行、[policy.py](../src/ajagent/harness/policy.py) 第 18 行、[registry.py](../src/ajagent/tools/common/registry.py) 第 15、37、60 行、[evidence.py](../src/ajagent/tools/common/evidence.py) 第 6 行。
 
-### 4.1 命令执行与 Docker Sandbox（V1 / V2）
+### 4.1 命令执行与 Docker Sandbox（单命令模式）
 
 `run_command` 和 `run_python` 共用同一执行策略。CLI 从配置读取 `[sandbox]`，创建 `Execution` 时选择后端。模型只能提交工具参数，不能更换后端、镜像、挂载或网络策略。已有的审批、pending、Budget 和结果脱敏仍由 Runner 负责。
 
@@ -245,7 +245,7 @@ flowchart TD
 
 ```sh
 docker build -t ajagent-sandbox:v1 - < sandbox/Dockerfile
-AJAGENT_TEST_DOCKER=1 uv run pytest -q tests/test_sandbox*.py
+AJAGENT_TEST_DOCKER=1 uv run pytest -q tests/test_sandbox*.py tests/test_session_sandbox.py
 ```
 
 [工具配置模板](../config/tools.example.toml) 默认选择 Docker。已有配置在 `config/tools.local.toml` 中添加或修改以下表。省略整个表时兼容旧配置，使用 `local`，命令具有宿主机用户权限。Docker 模式下缺少 CLI、引擎或镜像会报错，不会切换到 local。
@@ -254,6 +254,8 @@ AJAGENT_TEST_DOCKER=1 uv run pytest -q tests/test_sandbox*.py
 [sandbox]
 backend = "docker"
 mode = "workspace-write"
+lifecycle = "session"
+idle_seconds = 900
 memory_mb = 512
 cpus = 1.0
 pids_limit = 64
@@ -261,12 +263,12 @@ snapshot_bytes = 67108864
 snapshot_entries = 5000
 ```
 
-**单次执行的边界。**
+**单次执行的边界。** 上图展示 `lifecycle = "command"`（旧配置省略该字段时的行为）。模板与当前本地配置使用第 4.3 节的会话模式。
 
 1. `run_command` 校验 argv 首项，保留相对工作目录。`run_python` 只接受工作区内现有的 Python 脚本，在容器中使用 `python -B /workspace/...`。两个入口都不拼接 Shell 字符串。
 2. 每次调用复制整个工作区中允许访问的普通文件。沿用 Workspace 路径规则，排除隐藏路径、主配置、`*.local.toml`、软硬链接及特殊文件。默认最多扫描 5000 个条目、复制 64 MiB，超限返回 `too_large`。普通文件中的凭据仍可能被读取，请将密钥放在受保护位置。
 3. `read-only` 模式把快照只读挂载到 `/workspace`。V2 将快照只读挂载到 `/input`，再复制到容器内可写的 `/workspace`。两种模式下，根文件系统只读，`/tmp` 提供 64 MiB 临时空间。容器使用 UID/GID 10001，禁用外部网络、额外 capabilities 和提权。镜像包含 Python 3.12、pytest、rg，不继承宿主机虚拟环境。需要其他依赖时在可信镜像中预装并重新构建。
-4. 快照、创建和执行共享 Runner 给出的剩余时间。正常结束、超时或中断均尝试强制删除指定容器，清理另设 5 秒上限。若 Docker 服务中断导致无法确认清理，根据错误中的容器名运行 `docker ps -a` 核查。进程被强制杀死时无法保证 finally 执行。
+4. 快照、创建和执行共享 Runner 给出的剩余时间。单命令模式在正常结束、超时或中断时均尝试强制删除指定容器，清理另设 5 秒上限。若 Docker 服务中断导致无法确认清理，根据错误中的容器名运行 `docker ps -a` 核查。进程被强制杀死时无法保证 finally 执行。
 5. `run_command` 合并输出，`run_python` 分离 stdout/stderr。两者保留首尾截断、`exit_code` 和原有来源字段，并在 Docker 结果中附加 `sandbox` 信息。进程非零退出仍需按退出码判断。
 
 ### 4.2 V2 可写副本、逐文件审批和恢复
@@ -288,19 +290,60 @@ flowchart TD
     H -->|未获得授权| I[保持待审批]
     H -->|允许| J{再次检查路径与原始 SHA-256}
     J -->|冲突| K[拒绝覆盖，重新执行生成提案]
-    J -->|一致| L[write_file 写回并记录 FileHistory]
+    J -->|一致| L[写入或删除文件并记录 FileHistory]
     L --> M[更新 changed 和 Task 进度]
-    L --> N[restore_file 检查写后哈希并恢复]
+    L --> N[restore_file 校验写后哈希或路径空缺并恢复]
 ```
 
-- **范围。** 只接受普通 UTF-8 文件的新增和修改，遵循 `write_chars` 和 `max_file_bytes`。删除、链接、特殊文件、二进制、受保护路径和权限变更不会写回。移动文件可能出现一条新增和一条被拒绝的删除。非零退出、超时或采集失败不会写回文件。
+- **范围。** 支持普通 UTF-8 文件的新增、修改和删除。新增与修改受 `write_chars` 和 `max_file_bytes` 限制，删除要求原文件在快照内且不超过文件大小上限。链接、特殊文件、二进制、受保护路径和权限变更不会写回。移动文件会产生独立的新增与删除提案。非零退出、超时或采集失败不会写回文件。
+- **删除。** `type = "deleted"` 与写入空文件明确区分。批准后复查原始哈希，备份内容和权限再删除。恢复时要求原路径仍空缺，避免覆盖后来创建的同名文件。不会递归删除目录。
 - **审批。** 每个提案只对应一个固定路径和内容。拒绝写回会丢弃该提案，禁用 `write_file` 同样阻止写回。沿用已有的 `allow_all` 和工具自动批准配置，已授权时不会重复弹窗。多文件逐个处理，没有跨文件事务。
-- **生命周期。** 单次最多采集 64 个变更，采集报告上限 2 MiB，超限返回 `sandbox_diff`。当前执行器内存最多保留 64 个待处理提案。容器随命令销毁，提案在当前进程内可用，退出后需要重新生成。文件历史保存在 `.ajagent/changes`。
+- **生命周期。** 单次最多采集 64 个变更，采集报告上限 2 MiB，超限返回 `sandbox_diff`。当前执行器内存最多保留 64 个待处理提案。提案在当前进程内可用，退出后需要重新生成。文件历史保存在 `.ajagent/changes`。
 - **Plan 与 Task。** 先应用生成文件，再调用 `verify_task`。验收命令仍经 Runner 调用 `run_command`，读取新快照，检查真实文件及退出码。生成提案本身不计入持久进度。长输出进入 artifact 时仍保留退出码。文件工具、RAG 内部检索和 MCP 服务不在此容器内。
 
 变更采集见 [collect.py](../src/ajagent/sandbox/collect.py#L31)，提案校验和写回见 [changes.py](../src/ajagent/sandbox/changes.py#L19)。
 
 实现入口见 [Execution](../src/ajagent/tools/execution/runtime.py#L11)、[策略](../src/ajagent/sandbox/policy.py#L5)、[工作区快照](../src/ajagent/sandbox/workspace.py#L17)、[Docker 执行器](../src/ajagent/sandbox/docker.py#L24)、[进程管理](../src/ajagent/sandbox/process.py#L11) 和 [Task 验收](../src/ajagent/tasks/progress.py#L160)。
+
+### 4.3 V3 会话级 Docker 容器
+
+`lifecycle = "session"` 按工作区绝对路径与 Session ID 共同确定容器和数据卷。CLI 创建 Session 时只绑定 ID，首次获准运行命令时才连接 Docker。Plan、Task、上下文压缩都不切换容器。使用相同工作区和 `--resume SESSION_ID` 恢复会话，单独使用 `--task` 会创建新会话。
+
+```mermaid
+flowchart TD
+    A[获准执行命令] --> B[获取会话独占锁]
+    B --> C{检查容器、镜像和策略}
+    C -->|不存在或配置变化| D[创建或重建容器并连接专属卷]
+    C -->|已停止或上次异常退出| E[启动或重启容器]
+    C -->|当前进程已启动| F[刷新工作区快照]
+    D --> E
+    E --> F
+    F --> G[docker exec 执行命令]
+    G -->|正常返回| H[按 V2 生成提案并清空宿主机暂存目录]
+    H -->|下一条命令| C
+    H -->|空闲 900 秒或 CLI 退出| I[停止容器并保留数据卷]
+    G -->|超时或中断| I
+    I -->|恢复会话| C
+    I -->|显式 purge| J[删除对应容器和卷，保留会话记录]
+```
+
+| 路径 | 用途 | 下一条命令 | 停止后恢复 |
+|---|---|---|---|
+| `/workspace` | 当前项目副本 | 从真实项目刷新，未批准变更不参与验收 | 重新生成 |
+| `/session` | 专属 Docker 卷，也是 HOME，存放缓存、依赖和中间文件 | 保留 | 保留 |
+| `/tmp` | 容器临时文件 | 容器仍运行时可用 | 清空 |
+
+例如第一条命令用 Python 写入 `/session/result.json`，恢复会话后仍能通过 `run_command` 读取。需要交付到项目时，再复制到 `/workspace` 并申请写回。每次 exec 都启动新进程，Shell 变量和当前目录不会自动延续。不同会话可以看到同一真实项目中已批准的文件，各自的 `/session` 互不共享。持久卷不受 `snapshot_bytes` 限制，会占用 Docker 的磁盘空间。
+
+**资源管理。** 同一会话被其他进程占用时返回 `sandbox_busy`。正常退出时释放锁并停止容器。进程被强制终止后，下一次恢复会重启遗留的运行中容器。容器缺失或策略、镜像发生变化时复用原数据卷重建容器。卷自身被删除后无法恢复其中的数据。会话记录与 Docker 资源各自独立，直接删除记录不会触发清理。
+
+确定不再需要某个会话的运行环境时，在原项目目录执行以下命令。它会永久删除该会话的容器和数据卷，不删除项目文件、对话记录或 FileHistory。其他工作区可加 `--workspace /absolute/path`。
+
+```sh
+uv run python -m ajagent.sandbox purge SESSION_ID --yes
+```
+
+实现见 [SessionContainer](../src/ajagent/sandbox/session.py#L14)、[CLI 接入](../src/ajagent/cli.py#L106) 和 [生命周期测试](../tests/test_session_sandbox.py)。
 
 ## 5. 完成验证、预算收尾与异常退出
 

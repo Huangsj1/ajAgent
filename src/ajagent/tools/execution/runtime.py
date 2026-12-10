@@ -10,15 +10,19 @@ from ajagent.tools.common.base import ToolError, ToolSpec, schema
 
 
 class Execution:
-    def __init__(self, workspace, policy=SandboxPolicy()):
+    def __init__(self, workspace, policy=SandboxPolicy(), session_id=None):
         self.policy = policy
         self.workspace = workspace
         self.options = workspace.options
         self.timeout = workspace.timeout
         self.history = FileHistory(workspace)
         self.changes = Changes(self) if policy.mode == 'workspace-write' else None
-        self.executor = (DockerExecutor(workspace, policy, self.changes)
+        self.executor = (DockerExecutor(workspace, policy, self.changes, session_id)
                          if policy.backend == 'docker' else LocalExecutor(workspace))
+
+    def close(self):
+        if getattr(self.executor, 'session', None):
+            self.executor.session.close()
 
     def preview(self, path, content, *, full=False):
         """Preview the diff of a workspace file write"""
@@ -60,8 +64,10 @@ class Execution:
         environment = ('in an offline read-only Docker workspace copy' if self.policy.backend == 'docker'
                        else 'on the host without isolation')
         if self.changes:
-            environment = ('in a disposable offline Docker copy. Review changes and call '
+            environment = ('in a refreshed offline Docker workspace copy. Review changes and call '
                            'apply_sandbox_change per file to persist them')
+        if self.policy.lifecycle == 'session':
+            environment += '. Use /session for persistent scratch files. /workspace refreshes before each command'
         extra = self.changes.specs() if self.changes else []
         return extra + [ToolSpec('restore_file', 'Restore one file-tool write only when its current hash still matches. Does not undo commands or external changes.',
                          schema({'change_id': {'type':'string', 'pattern':'^[a-f0-9]{32}$'}}, ['change_id']), self.history.restore, 'execute'),

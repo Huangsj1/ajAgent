@@ -27,7 +27,7 @@ class Hooks:
         errors = [message for hook in self.before_finish if (message := hook(answer))]
         for name in sorted(self.changed):
             path = self.workspace.resolve(name)
-            if path.suffix.lower() != '.md':
+            if path.suffix.lower() != '.md' or not path.is_file():
                 continue
             text = path.read_text(encoding='utf-8')
             for target in re.findall(r'\]\(([^\s)]+)', text):

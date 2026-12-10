@@ -121,7 +121,12 @@ Path('mode').chmod(0o755)
         changes = {item['path']: item for item in data['changes']}
         assert not (tmp_path / '1.txt').exists()
         assert (tmp_path / 'delete.me').read_text() == 'safe'
-        for name in ['.env', 'binary', 'symlink', 'delete.me', 'mode']:
+        assert changes['delete.me']['type'] == 'deleted'
+        deleted, _ = run.execution.changes.apply(changes['delete.me']['proposal_id'])
+        assert not (tmp_path / 'delete.me').exists()
+        run.execution.history.restore(deleted['change_id'])
+        assert (tmp_path / 'delete.me').read_text() == 'safe'
+        for name in ['.env', 'binary', 'symlink', 'mode']:
             assert changes[name]['status'] == 'rejected', changes
         assert changes['demo.py']['type'] == 'modified'
         assert changes['nested/新.txt']['type'] == 'created'

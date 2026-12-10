@@ -11,8 +11,12 @@ class SandboxPolicy:
     pids_limit: int = 64
     snapshot_bytes: int = 64 * 1024 * 1024
     snapshot_entries: int = 5000
+    lifecycle: str = 'command'
+    idle_seconds: int = 900
 
     def __post_init__(self):
+        if self.lifecycle not in ('command', 'session') or (self.lifecycle == 'session' and self.backend != 'docker'):
+            raise ValueError('Session lifecycle requires Docker; choose command or session')
         if self.mode not in ('read-only', 'workspace-write'):
             raise ValueError('Unsupported sandbox.mode')
         if self.mode == 'workspace-write' and self.backend != 'docker':
