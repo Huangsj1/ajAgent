@@ -1,4 +1,5 @@
 """Stage regular files without exposing the original workspace to Docker."""
+from hashlib import sha256
 import os
 from pathlib import Path
 import stat
@@ -15,8 +16,9 @@ def remaining(deadline):
 
 
 def snapshot(workspace, destination, policy, deadline):
+    manifest = {}
     entries = size = 0
-    destination.mkdir()
+    destination.mkdir(exist_ok=True)
     destination.chmod(0o755)
     # Anchor file opens to directory descriptors even if a path is replaced.
     for base, dirs, names, fd in os.fwalk(workspace.root, follow_symlinks=False):
@@ -45,11 +47,17 @@ def snapshot(workspace, destination, policy, deadline):
                 info = os.fstat(source.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     continue
+                digest = sha256() if policy.workspace_scope == "run" else None
                 with target.open('xb') as output:
                     while chunk := source.read(65536):
                         remaining(deadline)
                         size += len(chunk)
                         if size > policy.snapshot_bytes:
                             raise ToolError('too_large', 'Sandbox snapshot byte limit exceeded')
+                        if digest is not None:
+                            digest.update(chunk)
                         output.write(chunk)
+                if digest is not None:
+                    manifest[str(path)] = digest.hexdigest()
                 target.chmod(0o755 if info.st_mode & 0o111 else 0o644)
+    return manifest

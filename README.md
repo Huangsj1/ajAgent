@@ -14,7 +14,7 @@ for file in config/*.example.toml; do
 done
 ```
 
-新配置默认用 Docker 运行 `run_command` 和 `run_python`。首次执行命令前启动 Docker，在仓库根目录运行 `docker build -t ajagent-sandbox:v1 - < sandbox/Dockerfile`。旧配置没有 `[sandbox]` 时仍在宿主机执行。模板按会话复用容器。`/workspace` 每次从真实项目刷新，新增、修改和删除需经 `apply_sandbox_change` 写回。`/session` 保存跨命令和恢复后的中间文件。详见[沙箱生命周期与清理](docs/execution-flow.md#43-v3-会话级-docker-容器)。
+新配置默认用 Docker 运行 `run_command` 和 `run_python`。首次执行命令前启动 Docker，在仓库根目录运行 `docker build -t ajagent-sandbox:v1 - < sandbox/Dockerfile`。旧配置没有 `[sandbox]` 时仍在宿主机执行。模板按会话复用容器，每次 Run 只初始化一份工作副本。文件工具与命令共享 `/workspace`，新增、修改和删除通过 `commit_changes` 审阅写回。`/session` 保存跨 Run 的中间文件。详见[Run 级工作区](docs/execution-flow.md#44-v4-run-级统一工作区)和[容器清理](docs/execution-flow.md#43-v3-会话级-docker-容器)。
 
 在 `config/models.local.toml` 填写模型名称与 API key，在 `config/runtime.local.toml` 选择默认 provider。所有 `*.local.toml` 都被 Git 忽略。
 

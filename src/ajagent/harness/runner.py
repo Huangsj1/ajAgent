@@ -1,5 +1,5 @@
 """Execution management around the existing agent loop, never a second loop."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +17,7 @@ from ajagent.harness.events import Events, redactor
 from ajagent.harness.hooks import Hooks
 from ajagent.harness.policy import Policy
 from ajagent.harness.state import RunState
+from ajagent.harness.workspace import commit_boundary, finish_workspace, prepare_commit
 
 
 class Runner:
@@ -177,15 +178,27 @@ class Runner:
                 description = self.execution.changes.inspect(**args)
             if call.name == 'write_file':
                 description = self.execution.preview(**args)
-            if self.policy.needs_approval(tool, args):
+            scope = args
+            if self.execution.commit and call.name in {'write_file', 'apply_proposal'}:
+                # The actual host mutation has its own permission boundary.
+                tool = replace(tool, effect='stage')
+            if call.name == 'commit_changes':
+                tool, description, accepted = prepare_commit(self, tool, args)
+                scope = {'review_id': description['review_id']}
+            if self.policy.needs_approval(tool, scope):
                 self.events.emit('permission_requested', self.step, call.call_id, tool=call.name,
                                    summary=description)
                 self.state.status = 'waiting_for_user'
                 self.save()
-            decision = self.policy.decide(tool, args, self.clean(description))
+            decision = self.policy.decide(tool, scope, self.clean(description))
+            if call.name == 'commit_changes' and isinstance(decision, list):
+                accepted.intersection_update(decision)
+                decision = 'allow' if accepted else 'deny'
             self.state.status = 'running'
             self.events.emit('permission_decided', self.step, call.call_id, tool=call.name, decision=decision)
             if decision != 'allow':
+                if call.name == 'commit_changes' and decision == 'deny':
+                    self.execution.commit.refused = True
                 if call.name == 'apply_sandbox_change' and decision == 'deny':
                     self.execution.changes.discard(**args)
                 self.needs_permission |= decision == 'ask'
@@ -275,11 +288,25 @@ class Runner:
             self.session.flush()
             self.batch_finished()
             return result
-        errors = self.hooks.validate(answer, validate)
+        try:
+            manager = self.execution.commit if self.parent is None else None
+            staged = manager.select() if manager else {}
+            errors = self.hooks.validate(answer, validate, staged)
+        except ToolError as exc:
+            return exc.code, [exc.message]
+        except (ValueError, OSError):
+            return 'workspace_error', ['Unable to validate working files']
         self.events.emit('validation_finished', self.step, errors=errors)
         if self.needs_permission:
             return 'permission_required', errors
         if not errors:
+            try:
+                if answer.strip():
+                    commit_boundary(self, 'before_finish')
+            except ToolError as exc:
+                return exc.code, [exc.message]
+            except (ValueError, OSError):
+                return 'workspace_error', ['Cannot review workspace changes safely']
             return None, []
         if self.repairs >= self.options.max_repairs:
             return 'validation_failed', errors
@@ -330,6 +357,7 @@ class Runner:
             self.session.finish(result)
         finally:
             self.session.flush()
+        finish_workspace(self, result.status)
         self.state.finish(result.status)
         self.save()
         self.events.emit('run_finished', self.step, state=self.state.status, reason=result.status,

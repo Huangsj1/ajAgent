@@ -18,14 +18,17 @@ class Hooks:
         return [message for hook in self.before_tool if (message := hook(call, args))]
 
     def after(self, call, args, result):
-        if result.ok and call.name in {'write_file', 'apply_proposal', 'apply_sandbox_change', 'restore_file'}:
+        if (result.ok and call.name in {'write_file', 'apply_proposal', 'apply_sandbox_change', 'restore_file'}
+                and result.data.get('status') != 'staged'):
             self.changed.add(args['path'] if call.name == 'write_file' else result.data['path'])
         for hook in self.after_tool:
             hook(call, args, result)
 
-    def validate(self, answer, run_validation):
+    def validate(self, answer, run_validation, staged=()):
         errors = [message for hook in self.before_finish if (message := hook(answer))]
-        for name in sorted(self.changed):
+        # Validate staged files without claiming they are already durable.
+        changed = self.changed.union(staged)
+        for name in sorted(changed):
             path = self.workspace.resolve(name)
             if path.suffix.lower() != '.md' or not path.is_file():
                 continue
@@ -37,7 +40,7 @@ class Hooks:
                     continue
                 if not (path.parent / unquote(url.path)).exists():
                     errors.append(f'{name}: missing local reference {target}')
-        if self.changed and self.validation_command:
+        if changed and self.validation_command:
             result = run_validation(self.validation_command)
             if not result.ok:
                 errors.append(str(result.error))

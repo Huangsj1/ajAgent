@@ -9,14 +9,21 @@ from ajagent.tools.common.persistence import identifier, save_json
 from ajagent.tools.common.base import ToolError
 
 
-def replace_file(target, content):
+def replace_file(target, content, *, exclusive=False):
     """Replace atomically so interruption cannot leave a half-written file."""
     temporary = target.with_name(f'.{target.name}.{uuid4().hex}.tmp')
     try:
         temporary.write_bytes(content)
         if target.exists():
             os.chmod(temporary, stat.S_IMODE(target.stat().st_mode))
-        temporary.replace(target)
+        if exclusive:
+            # Do not replace a path created after review.
+            try:
+                os.link(temporary, target)
+            except FileExistsError:
+                raise ToolError('workspace_conflict', 'Target already exists') from None
+        else:
+            temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
 

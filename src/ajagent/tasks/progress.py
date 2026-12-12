@@ -7,13 +7,14 @@ import fcntl
 from ajagent.tasks.plan import TaskOptions
 from ajagent.tools.common.persistence import identifier, save_json
 from ajagent.core.types import ToolCall
+from ajagent.harness.workspace import commit_boundary
 from ajagent.tools.common.base import ToolError
 
 
 class TaskProgress:
     def __init__(self, runner, options=TaskOptions(), task_id=None):
         self.runner, self.options = runner, options
-        self.workspace = runner.execution.workspace
+        self.workspace = runner.execution.host
         self.root = self.workspace.root / '.ajagent' / 'tasks'
         self.data = self.directory = self.lock = None
         self.last_revision = self.last_progress_step = 0
@@ -151,6 +152,7 @@ class TaskProgress:
 
     def checkpoint(self, summary, next_step):
         self.require()
+        commit_boundary(self.runner, 'checkpoint_task')
         self.data.update(summary=summary, next_step=next_step)
         self.save()
         if self.options.compact_on_checkpoint:
@@ -160,6 +162,7 @@ class TaskProgress:
     def verify(self, summary):
         self.require()
         task = self.find(self.data['active'])
+        commit_boundary(self.runner, 'verify_task')
         before = self.hashes(task, allow_missing=True)
         evidence = []
         for argv in task['checks']:
@@ -172,7 +175,14 @@ class TaskProgress:
                              'result':result.data if result.ok else result.error})
             if not evidence[-1]['ok']:
                 break
+        if all(item['ok'] for item in evidence):
+            commit_boundary(self.runner, 'verify_outputs')
         after = self.hashes(task)
+        if self.runner.execution.commit and all(item['ok'] for item in evidence):
+            view = self.runner.execution.workspace
+            if any(view.base.get(str(self.workspace.resolve(path).relative_to(self.workspace.root))) != digest
+                   for path, digest in after.items()):
+                raise ToolError('workspace_conflict', 'Task output differs from the verified workspace')
         passed = len(evidence) == len(task['checks']) and all(e['ok'] for e in evidence) and all(after.get(path) == digest for path, digest in before.items())
         task.update(status='passed' if passed else 'failed', evidence=evidence, hashes=after if passed else {}, summary=summary)
         self.data['active'] = None if passed else task['id']
@@ -204,6 +214,13 @@ class TaskProgress:
         if not self.data:
             return None
         self.refresh()
+        if self.runner.execution.commit:
+            pending = self.runner.execution.commit.select()
+            for task in self.data['tasks']:
+                if task['status'] == 'passed' and any(
+                        str(self.workspace.resolve(path).relative_to(self.workspace.root)) in pending
+                        for path in task['paths']):
+                    return 'Verified outputs have staged edits. Commit or discard them and verify again.'
         remaining = [t['id'] for t in self.data['tasks'] if t['status'] != 'passed']
         return 'Plan unfinished; continue work and verification: ' + ', '.join(remaining) if remaining else None
 

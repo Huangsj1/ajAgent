@@ -15,6 +15,7 @@ class LocalSearch:
         self.options = options.retrieval
         timeout = self.options.local_timeout if timeout is None else timeout
         target = Path(root).expanduser().absolute()
+        self.prefix = Path('.')
         self.target_file = target.name if target.is_file() else None
         self.workspace = Workspace(target.parent if self.target_file else target, config_path, timeout, options.tools)
         if self.target_file:
@@ -28,8 +29,11 @@ class LocalSearch:
             raise ValueError("Invalid local search parameters")
         files, result = [], SearchResult()
         # 1. Collect all files in the workspace, skipping oversized files and applying glob filtering.
-        candidates = ([(self.target_file, self.workspace.resolve(self.target_file))]
-                      if self.target_file else self.workspace.files("."))
+        if self.target_file:
+            name = str(self.prefix / self.target_file)
+            candidates = [(name, self.workspace.resolve(name))]
+        else:
+            candidates = self.workspace.files(self.prefix)
         for name, path in candidates:
             if glob and not path.match(glob):
                 continue

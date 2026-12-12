@@ -16,7 +16,7 @@
 | 模型结果 | 必须先检查 `stop_reason == completed`。incomplete/refused/empty_output 等直接结束，不执行该响应里的工具，也不进入普通完成验证。 |
 | 权限 | read 通常直接允许，但 deny 优先；write/execute 仅在没有自动批准或已保存授权时询问。未配置交互回调时返回 permission_required 工具错误，正常答案路径最终会被同名状态拦截。 |
 | 并行条件 | 仅连续的 `effect == read AND parallel == True` 工具组成并行组。其他调用都是串行屏障；结果始终按原调用顺序回填。delegate 默认符合并行条件，task_status 则显式禁止并行。 |
-| changed 与 evidence | 内置 changed 追踪成功的 write_file/apply_proposal/apply_sandbox_change/restore_file；不会自动发现任意命令修改的所有文件。`EvidenceMap.add()` 只接收成功工具的 sources，规范化并去重，来源记录本身不证明结论正确。 |
+| changed 与 evidence | V4 的 changed 只追踪实际写回或恢复的路径，暂存变更在完成验证时一并检查。旧模式沿用文件工具级追踪。`EvidenceMap.add()` 只接收成功工具的 sources，规范化并去重，来源记录本身不证明结论正确。 |
 | 完成验证 | 除 Markdown 本地链接外，还执行 before_finish hooks（包括任务计划完成检查），有 changed 且配置了 validation_command 时执行验收命令。失败最多反馈修复 max_repairs 次，之后 validation_failed。 |
 | 重复检测 | signature 包含工具名、规范化参数与序列化结果，并排序、排除 call ID。默认最近 12 个批次中同一 signature 第 2 次触发低预算提示，第 3 次立即无工具收尾，状态 no_progress；不要求连续重复。 |
 | 最终收尾 | finalize 使用原始请求、预算提示和能容纳的最近完整工具证据，不纳入 assistant 计划文字，不携带工具；绕过普通 before_finish 验证，保留 step_limit/budget_limit/no_progress 原因。硬预算或时间耗尽可能无法再请求收尾。 |
@@ -245,7 +245,7 @@ flowchart TD
 
 ```sh
 docker build -t ajagent-sandbox:v1 - < sandbox/Dockerfile
-AJAGENT_TEST_DOCKER=1 uv run pytest -q tests/test_sandbox*.py tests/test_session_sandbox.py
+AJAGENT_TEST_DOCKER=1 uv run pytest -q tests/test_sandbox*.py tests/test_session_sandbox.py tests/test_run_workspace.py
 ```
 
 [工具配置模板](../config/tools.example.toml) 默认选择 Docker。已有配置在 `config/tools.local.toml` 中添加或修改以下表。省略整个表时兼容旧配置，使用 `local`，命令具有宿主机用户权限。Docker 模式下缺少 CLI、引擎或镜像会报错，不会切换到 local。
@@ -255,6 +255,7 @@ AJAGENT_TEST_DOCKER=1 uv run pytest -q tests/test_sandbox*.py tests/test_session
 backend = "docker"
 mode = "workspace-write"
 lifecycle = "session"
+workspace_scope = "run"
 idle_seconds = 900
 memory_mb = 512
 cpus = 1.0
@@ -263,7 +264,7 @@ snapshot_bytes = 67108864
 snapshot_entries = 5000
 ```
 
-**单次执行的边界。** 上图展示 `lifecycle = "command"`（旧配置省略该字段时的行为）。模板与当前本地配置使用第 4.3 节的会话模式。
+**单次执行的边界。** 上图展示 `lifecycle = "command"`（旧配置省略该字段时的行为）。第 4.3 节说明会话容器，第 4.4 节说明当前模板启用的 Run 级工作区。
 
 1. `run_command` 校验 argv 首项，保留相对工作目录。`run_python` 只接受工作区内现有的 Python 脚本，在容器中使用 `python -B /workspace/...`。两个入口都不拼接 Shell 字符串。
 2. 每次调用复制整个工作区中允许访问的普通文件。沿用 Workspace 路径规则，排除隐藏路径、主配置、`*.local.toml`、软硬链接及特殊文件。默认最多扫描 5000 个条目、复制 64 MiB，超限返回 `too_large`。普通文件中的凭据仍可能被读取，请将密钥放在受保护位置。
@@ -271,7 +272,7 @@ snapshot_entries = 5000
 4. 快照、创建和执行共享 Runner 给出的剩余时间。单命令模式在正常结束、超时或中断时均尝试强制删除指定容器，清理另设 5 秒上限。若 Docker 服务中断导致无法确认清理，根据错误中的容器名运行 `docker ps -a` 核查。进程被强制杀死时无法保证 finally 执行。
 5. `run_command` 合并输出，`run_python` 分离 stdout/stderr。两者保留首尾截断、`exit_code` 和原有来源字段，并在 Docker 结果中附加 `sandbox` 信息。进程非零退出仍需按退出码判断。
 
-### 4.2 V2 可写副本、逐文件审批和恢复
+### 4.2 V2 可写副本、逐文件审批和恢复（command 工作区）
 
 模板默认使用 `workspace-write`。已有 Docker 配置省略 `mode` 时沿用 V1 的 `read-only`。两者复用同一镜像。可写副本使用 tmpfs，容量为 `snapshot_bytes`，初始文件也占用其中的空间。
 
@@ -306,6 +307,8 @@ flowchart TD
 实现入口见 [Execution](../src/ajagent/tools/execution/runtime.py#L11)、[策略](../src/ajagent/sandbox/policy.py#L5)、[工作区快照](../src/ajagent/sandbox/workspace.py#L17)、[Docker 执行器](../src/ajagent/sandbox/docker.py#L24)、[进程管理](../src/ajagent/sandbox/process.py#L11) 和 [Task 验收](../src/ajagent/tasks/progress.py#L160)。
 
 ### 4.3 V3 会话级 Docker 容器
+
+下图与路径表描述 `workspace_scope = "command"`。V4 复用会话容器的管理机制，工作区的刷新与审批时机见第 4.4 节。
 
 `lifecycle = "session"` 按工作区绝对路径与 Session ID 共同确定容器和数据卷。CLI 创建 Session 时只绑定 ID，首次获准运行命令时才连接 Docker。Plan、Task、上下文压缩都不切换容器。使用相同工作区和 `--resume SESSION_ID` 恢复会话，单独使用 `--task` 会创建新会话。
 
@@ -345,6 +348,83 @@ uv run python -m ajagent.sandbox purge SESSION_ID --yes
 
 实现见 [SessionContainer](../src/ajagent/sandbox/session.py#L14)、[CLI 接入](../src/ajagent/cli.py#L106) 和 [生命周期测试](../tests/test_session_sandbox.py)。
 
+### 4.4 V4 Run 级统一工作区
+
+当前模板使用 `lifecycle = "session"`、`mode = "workspace-write"`、`workspace_scope = "run"`。容器按会话复用，项目副本按一次 `Runner.run()` 隔离。仅在首次需要项目文件时复制一次。纯对话不创建副本，单纯读取文件也不需要启动新容器。旧配置省略 `workspace_scope` 时仍采用 `command`，可按 4.1～4.3 的流程运行。Run 模式要求 Docker、会话生命周期和可写副本同时启用。
+
+#### V4.1 快照与容器
+
+```mermaid
+flowchart TD
+    A[Runner.run] --> B{需要项目文件?}
+    B -->|否| C[继续对话或使用独立工具]
+    C --> B
+    B -->|是| D[获取会话锁，清理遗留副本]
+    D --> E[筛选并复制一次，边读边计算每个文件的 SHA-256]
+    E --> F[RunWorkspace 工作副本]
+    F --> G{当前操作}
+    G -->|文件工具或本地代码检索| H[直接访问工作副本]
+    G -->|命令| I[创建或恢复会话容器，可写挂载副本到 /workspace]
+    I --> J[docker exec 执行命令]
+    J --> K[暂停容器，检查文件类型和容量]
+    K --> G
+    H --> G
+    G -->|查询变化或到达提交点| L[按需比较工作副本和基线]
+    L --> M[审阅并提交、丢弃或继续编辑]
+    M -->|继续| G
+    M -->|结束| N[停止容器，清空副本并释放锁，保留 /session]
+```
+
+宿主机目录 `.ajagent/sandboxes/<session-key>/work` 是固定的挂载源。Docker 只能看到筛选后的项目副本，不挂载真实项目根目录。命令之间保留副本，容器因空闲停止或因超时重启后仍可使用它。命令非零退出时，已写入的内容保留在副本中，后续步骤可以排查、修复或丢弃。下一次 Run 重新建立基线，不做跨 Run 增量同步或 CoW。
+
+| 资源或工具 | 实际访问位置 |
+|---|---|
+| `read_file`、`write_file`、`list_files`、`search_files`、项目 SQLite 查询 | 同一份 Run 副本 |
+| `run_command`、`run_python` | 容器中的 `/workspace`，直接对应上述副本 |
+| 本地项目检索、子 Agent 读取与补丁提案 | 读取副本。父 Agent 应用提案后也只写入副本 |
+| 外部知识库、已有语义索引、Web、MCP | 沿用独立的数据源和权限，不自动重建语义索引 |
+| Session、Task、预算、授权、FileHistory | 由宿主机管理，容器无法通过项目副本读取隐藏状态 |
+| `/session` | 当前会话独立的数据卷，用于跨 Run 的缓存和中间数据 |
+
+例如，`write_file` 创建 `generate.py`，`run_python` 执行后生成 `report.txt`，下一步 `read_file` 可以直接看到报告。这时两个文件都尚未写回。若只希望交付报告，可先调用 `discard_changes({"paths":["generate.py"]})`，然后审阅报告。
+
+实现见 [RunWorkspace](../src/ajagent/workspace/manager.py#L28)、[快照与哈希](../src/ajagent/sandbox/workspace.py#L18)、[目录检查](../src/ajagent/workspace/manifest.py#L14) 和 [容器调度](../src/ajagent/sandbox/session.py#L132)。
+
+#### V4.2 变更审阅与写回
+
+| 工具 | 行为 |
+|---|---|
+| `workspace_status` | 列出相对基线的新增、修改、删除 |
+| `workspace_diff` | 预览文本 Diff 和前后哈希，可用 `paths` 指定文件 |
+| `commit_changes` | 审阅并提交指定路径，省略 `paths` 时审阅全部待提交变更 |
+| `discard_changes` | 将指定路径恢复为宿主机当前版本，省略 `paths` 时丢弃全部待提交修改 |
+| `restore_file` | 通过 `change_id` 恢复已提交文件；有未处理变更时需先提交或丢弃 |
+
+1. `write_file` 和 `apply_proposal` 返回 `staged`，明确的 deny 规则仍生效。命令执行授权与真实项目写回分开。V4 用上述工具替代逐命令的 `apply_sandbox_change` 和 `discard_sandbox_change`。
+2. 需要比较时才读取副本内容计算哈希。未再次写入时，状态、验证和审阅可复用同一次扫描。每次审阅最多 64 个文件，Diff 合计最多 2 Mi 字符。超限时用 `paths` 分批处理。只提交符合限制的普通 UTF-8 文件；隐藏目录不参与提交，权限变化不会写回。
+3. CLI 支持 `all`、`review`、`no`。授权对象包含完整变更的摘要，批准后复查整批文件，再逐文件核对基线。若宿主机内容发生变化则返回 `workspace_conflict`，不覆盖外部编辑。可以先保存自己的修改，再用 `discard_changes` 取回外部版本并重新编辑。已有 `allow_all`、显式允许 `commit_changes` 的自动授权仍然有效，禁止 `write_file` 或 `apply_sandbox_change` 同样阻止提交。
+4. 每个成功提交的文件生成独立的 `change_id`，记录 `workspace_committed` 并更新基线与 `Hooks.changed`。逐文件只批准部分时，已接受项保留，拒绝项从宿主机刷新，本轮不能直接报告成功。跨文件提交不是原子事务，中途发生错误时需按记录检查已写入项。
+
+实现见 [CommitManager](../src/ajagent/workspace/commit.py#L29)、[FileWriter](../src/ajagent/tools/files/writer.py) 和 [Runner 审批接入](../src/ajagent/harness/runner.py#L178)。
+
+#### V4.3 完成、验收和异常退出
+
+| 边界 | 执行顺序 |
+|---|---|
+| 普通 Step、上下文压缩 | 继续使用同一副本，无自动提交 |
+| `checkpoint_task` | 先处理待提交变更，再保存进度和下一步 |
+| `verify_task` | 先提交已有修改，再运行声明的检查。检查成功后审阅新产物，核对真实项目输出哈希及工作区基线，通过后才标记 passed |
+| 正常完成 | 对已提交和暂存路径运行 Markdown 检查与配置的验收命令；验证成功且回答非空时自动请求提交剩余修改 |
+| 无授权、拒绝、冲突或部分通过 | 返回相应的未完成状态，不把未提交文件当作真实交付 |
+| 预算耗尽、异常结束 | 不自动写回，尽可能保存脱敏的审阅 artifact。查看 `workspace_uncommitted` 事件；无法安全生成 Diff 时只记录错误 |
+| 用户取消 | 停止执行并清理工作副本，不自动撤销之前已批准的提交 |
+
+自动提交也经过 Runner 的工具预算、审批和 pending 记录。恢复会话保留真实项目和 `/session`，不会自动重放未提交的变更。恢复用的 artifact 仅供人工核对，不是精确的文件备份。
+
+**隔离边界。** Run 模式使用可写 bind mount，容器以非 root 身份执行，保留断网、CPU、内存、进程数和只读根文件系统限制。对单文件设置 `fsize` 上限，长命令期间轮询目录大小和条目数量，命令返回后复查并拒绝链接或特殊文件。总量检查不等同于文件系统硬配额，短时间内可能超限。需要 tmpfs 硬容量限制时，选择 `workspace_scope = "command"`。两种模式的 `/session` 卷都没有独立硬配额。
+
+实现见 [提交与收尾](../src/ajagent/harness/workspace.py#L21)、[Task 验收](../src/ajagent/tasks/progress.py#L162) 和 [V4 测试](../tests/test_run_workspace.py)。
+
 ## 5. 完成验证、预算收尾与异常退出
 
 ```mermaid
@@ -352,14 +432,18 @@ flowchart TD
     A[正常 completed 模型响应<br/>没有 tool_calls] --> B[持久化答案批次<br/>batch_finished]
     B --> C[before_finish 调用 Hooks.validate]
     C --> D[before_finish hooks<br/>可含 TaskProgress 计划完成检查]
-    D --> E[遍历 changed 中的 Markdown<br/>只检查有 path 且无 scheme 的链接是否存在]
-    E --> F{有 changed 且配置 validation_command?}
+    D --> E[遍历已提交和暂存的 Markdown<br/>只检查有 path 且无 scheme 的链接是否存在]
+    E --> F{有修改且配置 validation_command?}
     F -->|是| G[经 Runner.execute 执行验收命令<br/>记录结果、flush、batch_finished]
     F -->|否| H{needs_permission?}
     G --> H
     H -->|是| P([permission_required])
     H -->|否| I{有验证错误?}
-    I -->|否| OK([completed；空文本为 empty_output])
+    I -->|否| W{V4 非空回答有待提交修改?}
+    W -->|是| WC[经 Runner 审阅并提交]
+    WC -->|拒绝、冲突或未全部接受| WS([未完成，返回具体原因])
+    WC -->|全部通过| OK([completed])
+    W -->|否| WO([completed；空文本为 empty_output])
     I -->|是| J{repairs 已达 max_repairs?}
     J -->|是| VF([validation_failed])
     J -->|否| K[repairs 加一<br/>追加验证错误反馈，继续下一步]
@@ -398,8 +482,8 @@ flowchart TD
     A[模型调用 plan_tasks<br/>定义目标、输出 paths、验收 checks] --> B[tasks.json 持久化计划<br/>一次只允许一个活动目标]
     B --> C[start_task<br/>主 agent 实现，按需委派独立分析]
     C --> D{阶段操作}
-    D -->|checkpoint_task| E[checkpoint 保存工具参数中的 summary / next_step<br/>不调用额外摘要模型]
-    D -->|verify_task| F[通过 Runner.execute 执行声明的 checks<br/>保存真实命令结果与文件哈希]
+    D -->|checkpoint_task| E[V4 先提交，再保存 summary / next_step<br/>不调用额外摘要模型]
+    D -->|verify_task| F[V4 先审阅已有修改，执行 checks<br/>成功后审阅新增产物，再核对宿主机文件哈希]
     F --> G{检查全部 exit 0、产物存在<br/>且检查前已存在文件内容未变?}
     G -->|否| H[failed 或工具错误<br/>保留活动目标，继续修复]
     H --> C

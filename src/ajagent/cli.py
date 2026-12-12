@@ -39,6 +39,17 @@ def trace(step, call, result):
 
 
 def approve(description):
+    if description.get('tool') == 'commit_changes':
+        changes = description['changes']
+        for item in changes:
+            print(f"{item['type']}  {item['path']}")
+            for line in item['diff'].splitlines():
+                print(''.join(c if c.isprintable() or c == '\t' else ascii(c)[1:-1] for c in line))
+        choice = input('Apply changes? [all/review/no]: ').strip().lower()
+        if choice == 'review':
+            return [item['path'] for item in changes
+                    if input(f"Apply {item['type']} {item['path']}? [y/N]: ").lower() == 'y']
+        return 'once' if choice == 'all' else 'deny'
     print(json.dumps(description, ensure_ascii=False, indent=2))
     answer = input('Allow? [once/session/allow_all (all tools in this session)/no]: ').strip().lower()
     return answer if answer in {'once', 'session', 'allow_all'} else 'deny'

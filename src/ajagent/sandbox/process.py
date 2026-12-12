@@ -8,7 +8,7 @@ import time
 from ajagent.tools.common.base import ToolError
 
 
-def capture(argv, cwd, timeout, output_limit, options, separate):
+def capture(argv, cwd, timeout, output_limit, options, separate, monitor=None):
     # No shell; descendants share a process group for cancellation and timeout.
     process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE if separate else subprocess.STDOUT,
                                start_new_session=True)
@@ -21,10 +21,14 @@ def capture(argv, cwd, timeout, output_limit, options, separate):
     if separate:
         selector.register(process.stderr, selectors.EVENT_READ, 'stderr')
     deadline = time.monotonic() + timeout
+    next_check = time.monotonic() + 0.5
     try:
         while selector.get_map():
             if time.monotonic() >= deadline:
                 raise ToolError('timeout', 'Command timed out; process group terminated')
+            if monitor and time.monotonic() >= next_check:
+                monitor()
+                next_check = time.monotonic() + 0.5
             for key, _ in selector.select(min(options.command_poll_seconds, max(0, deadline - time.monotonic()))):
                 chunk = os.read(key.fileobj.fileno(), options.command_chunk_bytes)
                 if not chunk:

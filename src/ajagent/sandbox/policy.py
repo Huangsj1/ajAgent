@@ -13,8 +13,13 @@ class SandboxPolicy:
     snapshot_entries: int = 5000
     lifecycle: str = 'command'
     idle_seconds: int = 900
+    workspace_scope: str = 'command'
 
     def __post_init__(self):
+        if self.workspace_scope not in ('command', 'run'):
+            raise ValueError('workspace_scope must be command or run')
+        if self.workspace_scope == 'run' and (self.lifecycle != 'session' or self.mode != 'workspace-write'):
+            raise ValueError('Run workspaces require session lifecycle and workspace-write mode')
         if self.lifecycle not in ('command', 'session') or (self.lifecycle == 'session' and self.backend != 'docker'):
             raise ValueError('Session lifecycle requires Docker; choose command or session')
         if self.mode not in ('read-only', 'workspace-write'):

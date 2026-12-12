@@ -21,6 +21,7 @@ class SessionContainer:
         self.policy = policy
         self.lock = RLock()
         self.lease = self.timer = self.container = None
+        self.paused = False
 
     def _acquire(self):
         # Acquire a lock on the session folder to prevent multiple processes from using the same container.
@@ -37,6 +38,20 @@ class SessionContainer:
             stream.close()
             raise ToolError('sandbox_busy', 'This session is already running in another process') from None
         self.lease = stream
+
+    def acquire_run(self):
+        self._acquire()
+        # A previous CLI may have died while its container could still write.
+        self.marker = self.folder / 'mounted'
+        if self.marker.exists() and not self.container:
+            from .docker import docker_cli
+            self.cli = docker_cli()
+            info = self._inspect('container', self.name, time.monotonic() + 5)
+            if info and info['State']['Running']:
+                self.container = info['Id']
+                self.paused = info['State']['Paused']
+                self._stop()
+            self.marker.unlink(missing_ok=True)
 
     def _call(self, *args, deadline, missing=False):
         # Run a Docker CLI command with a timeout and optional missing resource tolerance.
@@ -83,6 +98,9 @@ class SessionContainer:
         else:
             # A running container without this lease's handle outlived its previous CLI.
             # Restart it to drop orphan processes and volatile mounts before reuse.
+            if info['State']['Paused']:
+                self._call('unpause', info['Id'], deadline=deadline)
+                self.paused = False
             if info['State']['Running'] and self.container != info['Id']:
                 self._call('stop', '-t', '1', info['Id'], deadline=deadline)
                 info['State']['Running'] = False
@@ -90,7 +108,7 @@ class SessionContainer:
         # 3. Start the container and ensure the persistent /session volume is initialized with a sticky world-writable directory.
         if not info or not info['State']['Running']:
             self._call('start', self.container, deadline=deadline)
-            # Only initialize the volume root. User commands always run as UID 10001.
+            # Only initialize the volume root. User commands run without root privileges.
             self._call('exec', '-u', '0', self.container, '/bin/chmod', '1777', '/session', deadline=deadline)
         return self.container
 
@@ -100,6 +118,9 @@ class SessionContainer:
                 self.timer.cancel()
                 self.timer = None
             if self.container:
+                if self.paused:
+                    self._call('unpause', self.container, deadline=time.monotonic() + 5, missing=True)
+                    self.paused = False
                 self._call('stop', '-t', '1', self.container, deadline=time.monotonic() + 6, missing=True)
                 self.container = None
 
@@ -116,13 +137,19 @@ class SessionContainer:
                 self.timer.cancel()
                 self.timer = None
             try:
-                # 1. Clear the input/ directory to avoid exposing stale files to the container.
-                self._clear_input()
+                shared = self.policy.workspace_scope == 'run'
+                if shared:
+                    self.marker.touch()
+                else:
+                    self._clear_input()
+                    shutil.copytree(root, self.input, dirs_exist_ok=True)
                 container = self._ensure(create, image, deadline)
-                # 2. Copy the tmp/ snapshot into input/
-                shutil.copytree(root, self.input, dirs_exist_ok=True)
-                # 3. Execute the command in the container
                 data, sources = execute(container)
+                if shared:
+                    # Freeze detached descendants before host tools inspect untrusted paths.
+                    self._call('pause', container, deadline=deadline)
+                    self.paused = True
+                    data['sandbox']['workspace_scope'] = 'run'
                 data['sandbox'].update(lifecycle='session', container=container[:12], persistent_dir='/session')
                 self.expires = time.monotonic() + self.policy.idle_seconds
                 self.timer = Timer(self.policy.idle_seconds, self._idle)
@@ -134,7 +161,8 @@ class SessionContainer:
                 self._stop()
                 raise
             finally:
-                self._clear_input()
+                if self.policy.workspace_scope != 'run':
+                    self._clear_input()
 
     def _clear_input(self):
         for path in self.input.iterdir():
@@ -147,6 +175,8 @@ class SessionContainer:
         with self.lock:
             try:
                 self._stop()
+                if self.lease and hasattr(self, 'marker'):
+                    self.marker.unlink(missing_ok=True)
             finally:
                 if self.lease:
                     self.lease.close()

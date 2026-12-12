@@ -16,12 +16,14 @@ class Policy:
         return sha256(json.dumps([tool.name, scope], sort_keys=True).encode()).hexdigest()
 
     def needs_approval(self, tool, args):
-        return (tool.name not in self.denied and tool.effect != 'read'
+        return (tool.name not in self.denied and tool.effect not in {'read', 'stage'}
                 and tool.name not in self.allowed and ALLOW_ALL not in self.grants
                 and self.key(tool, args) not in self.grants)
 
     def decide(self, tool, args, describe):
-        if tool.name == 'apply_sandbox_change' and 'write_file' in self.denied:
+        if tool.name == 'commit_changes' and self.denied.intersection({'write_file', 'apply_sandbox_change'}):
+            return 'deny'
+        if tool.name in {'apply_sandbox_change', 'apply_proposal'} and 'write_file' in self.denied:
             return 'deny'
         if tool.name in self.denied:
             return 'deny'
@@ -30,6 +32,8 @@ class Policy:
         if self.ask is None:
             return 'ask'
         response = self.ask(describe)
+        if tool.name == 'commit_changes' and isinstance(response, list):
+            return response
         if response in {'session', ALLOW_ALL}:
             # Store the broad grant in the same session log as scoped grants.
             key = ALLOW_ALL if response == ALLOW_ALL else self.key(tool, args)

@@ -1,5 +1,6 @@
 """Offline execution in a disposable or session-owned container."""
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -30,6 +31,7 @@ class DockerExecutor:
             if not session_id:
                 raise ValueError("A session ID is required for session execution")
             self.session = SessionContainer(workspace, session_id, policy)
+        self.shared = policy.workspace_scope == 'run'
         self.changes = changes
         self.workspace = workspace
         self.policy = policy
@@ -41,6 +43,14 @@ class DockerExecutor:
         elif not argv or argv[0] not in self.workspace.options.allowed_commands:
             raise ToolError('forbidden', 'Executable is not allowed')
         cli = docker_cli()
+        if self.shared:
+            directory = Path('/workspace') / cwd.relative_to(self.workspace.root)
+            self.workspace.invalidate()
+            try:
+                return self._run(cli, self.workspace.root, directory, argv, deadline, script is not None)
+            finally:
+                # Failed and timed-out commands may have left partial changes too.
+                self.workspace.check_limits()
         with tempfile.TemporaryDirectory(prefix='ajagent-') as tmp:
             # create a temp workspace copy to avoid exposing the original workspace to Docker
             root = Path(tmp).resolve() / 'workspace'
@@ -51,24 +61,32 @@ class DockerExecutor:
     def _run(self, cli, root, directory, argv, deadline, separate):
         name = self.session.name if self.session else 'ajagent-v1-' + uuid4().hex
         source = self.session.input if self.session else root
+        mount = f'type=bind,src={source},dst={"/input" if self.changes else "/workspace"},readonly'
+        user = '10001:10001'
+        if self.shared:
+            mount = f'type=bind,src={root},dst=/workspace'
+            if os.getuid():
+                user = f'{os.getuid()}:{os.getgid()}'
         policy = self.policy
         options = self.workspace.options
         # All Docker options precede the fixed image. Model arguments are data.
         create = [
             cli, 'create', '--pull=never', '--name', name, '--network=none',
             '--memory', f'{policy.memory_mb}m', '--cpus', str(policy.cpus),
-            '--pids-limit', str(policy.pids_limit), '--user', '10001:10001',
+            '--pids-limit', str(policy.pids_limit), '--user', user,
             '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
             '--tmpfs', '/tmp:rw,nosuid,nodev,size=64m',
-            '--mount', f'type=bind,src={source},dst={"/input" if self.changes else "/workspace"},readonly',
+            '--mount', mount,
             '--workdir', '/workspace' if self.changes or self.session else str(directory),
         ]
         # Docker CLI can inject proxy credentials from its own config.
         for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'FTP_PROXY'):
             create.extend(['--env', f'{key}=', '--env', f'{key.lower()}='])
-        if self.changes:
+        if self.changes and not self.shared:
             # Workspace edits are isolated from both host files and the session volume.
             create += ['--tmpfs', f'/workspace:rw,nosuid,nodev,uid=10001,gid=10001,size={policy.snapshot_bytes}']
+        if self.shared:
+            create += ['--ulimit', f'fsize={policy.snapshot_bytes}:{policy.snapshot_bytes}']
         if self.session:
             return self.session.run(cli, root, create, IMAGE, deadline,
                                     lambda cid: self._execute_in_container(cli, cid, root, directory, argv, deadline, separate))
@@ -106,7 +124,7 @@ class DockerExecutor:
     def _execute_in_container(self, cli, name, root, directory, argv, deadline, separate):
         options = self.workspace.options
         # 1. Refresh writable /workspace with the snapshot
-        if self.changes:
+        if self.changes and not self.shared:
             reset = ("import os, shutil; "
                      "[shutil.rmtree(e.path) if e.is_dir(follow_symlinks=False) else os.unlink(e.path) "
                      "for e in os.scandir('/workspace')]; "
@@ -117,9 +135,10 @@ class DockerExecutor:
                 raise ToolError('sandbox_unavailable', 'Cannot refresh sandbox workspace. Check tmpfs capacity.')
         # 2. Run the command in the writable /workspace, with a timeout and bounded output.
         data, sources = capture([cli, 'exec', '-w', str(directory), name, *argv], root,
-                                remaining(deadline), options.command_output_bytes, options, separate)
+                                remaining(deadline), options.command_output_bytes, options, separate,
+                                monitor=self.workspace.monitor if self.shared else None)
         data['sandbox'] = {'backend': 'docker', 'mode': self.policy.mode, 'network': False}
-        if not self.changes:
+        if self.shared or not self.changes:
             return data, sources
         if data['exit_code'] != 0:
             data['changes'] = []

@@ -63,6 +63,11 @@ class ToolManager:
         self.instructions += '\nUse available tools only when useful. Cite source URIs/IDs. Search excerpts are not fetched pages.'
         self.instructions += '\nFor independent read tasks, emit multiple tool calls in one step. Writes execute in order. Final summaries must use verified results; do not invent numeric details such as exit-code classifications.'
         self.instructions += '\nDelegate independent subtasks with explicit contracts; inspect child proposals before applying them.'
+        if runner.execution.commit:
+            self.instructions += ('\nProject tools and commands share a run copy. Edits are staged. '
+                                  'Use workspace_status or workspace_diff to inspect them. Host commits require '
+                                  'review before verify_task, checkpoint_task and successful finish. '
+                                  'Do not claim rejected edits. Use /session for scratch files.')
         return self.registry
 
     def history_tools(self):
@@ -103,7 +108,15 @@ class ToolManager:
         from ajagent.rag.service import RagSettings, build_service
         from ajagent.tools.retrieval.search import retrieval_tool
         settings = RagSettings.load(self.settings.config_path, config=self.config)
-        tool = retrieval_tool(build_service(self.settings.workspace, settings, self.settings.config_path), self.settings.max_output_chars)
+        service = build_service(self.settings.workspace, settings, self.settings.config_path)
+        if self.runner.execution.commit and 'local' in service.backends:
+            local = service.backends['local']
+            view = self.runner.execution.workspace
+            if local.workspace.root.is_relative_to(view.host.root):
+                # Limit a configured subdirectory search to the same project-relative scope.
+                local.prefix = local.workspace.root.relative_to(view.host.root)
+                local.workspace = view
+        tool = retrieval_tool(service, self.settings.max_output_chars)
         lock = Lock()
         def retrieve(**args):
             # Shared model caches/index handles are serialized across child runners too.

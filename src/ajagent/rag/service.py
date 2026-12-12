@@ -83,7 +83,9 @@ class RetrievalService:
                 backend = self.backends[source]
                 if source in {'local', 'semantic'} and hasattr(backend, 'workspace'):
                     item.metadata['relative_path'] = item.uri
-                    item.uri = str(backend.workspace.root / item.uri)
+                    # Cite a stable project path even when local search uses a run copy.
+                    project = getattr(backend.workspace, 'host', backend.workspace)
+                    item.uri = str(project.root / item.uri)
                     item.id = identifier(item.uri, item.id)
                 key = (item.uri, item.start_line, item.end_line)
                 if key not in merged:
